@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+musinsa_state.json
+musinsa_profile/
+accounts.txt
+logs/
+dumps/
+.DS_Store
