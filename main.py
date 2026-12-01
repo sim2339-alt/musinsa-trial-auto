@@ -84,39 +84,51 @@ def _launch_context(p, headless: bool = False):
     return ctx
 
 
-def run_login(login_id: str | None = None, timeout_sec: int = 180) -> dict:
+def run_login(login_id: str | None = None, timeout_sec: int = 300) -> dict:
     from playwright.sync_api import sync_playwright
 
     print("[로그인] 무신사 로그인 창을 엽니다...", flush=True)
     with sync_playwright() as p:
         ctx = _launch_context(p, headless=False)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto("https://member.one.musinsa.com/login", wait_until="domcontentloaded")
+        page.goto("https://www.musinsa.com/mypage", wait_until="domcontentloaded")
+        time.sleep(2)
         if login_id:
             try:
-                id_box = page.locator("input[type='text'], input[name*='id'], input[placeholder*='이메일']").first
+                id_box = page.locator("input[type='text'], input[name*='id'], input[placeholder*='이메일'], input[placeholder*='통합계정']").first
                 if id_box.is_visible(timeout=3000):
                     id_box.fill(login_id)
             except Exception:
                 pass
-        print("[로그인] 브라우저에서 로그인을 완료해 주세요 (창이 닫히거나 홈으로 이동하면 저장됩니다).", flush=True)
+        print("[로그인] 브라우저에서 로그인을 완료해 주세요. (로그인 완료 후 창을 닫아도 저장됩니다)", flush=True)
         start = time.time()
         logged_in = False
         while time.time() - start < timeout_sec:
             if page.is_closed():
                 break
-            cur_url = page.url
-            if "member.one.musinsa.com/login" not in cur_url and "musinsa.com" in cur_url:
-                logged_in = True
-                time.sleep(2)
-                break
+            try:
+                cur_url = page.url
+                if "member.one.musinsa.com" not in cur_url and "musinsa.com" in cur_url:
+                    has_logout = page.evaluate(
+                        """() => {
+                            const t = document.body ? document.body.innerText : '';
+                            return t.includes('로그아웃') || !!document.querySelector('a[href*="logout"], button[aria-label*="로그아웃"]');
+                        }"""
+                    )
+                    if has_logout:
+                        logged_in = True
+                        print("[로그인] 로그인 확인됨! 2초 뒤 저장하고 닫습니다.", flush=True)
+                        time.sleep(2)
+                        break
+            except Exception:
+                pass
             time.sleep(1)
         try:
             ctx.storage_state(path=str(STATE_PATH))
         except Exception:
             pass
         ctx.close()
-    print(f"[로그인] 완료 (상태: {'성공' if logged_in else '종료'})", flush=True)
+    print(f"[로그인] 완료 (상태: {'성공' if logged_in else '창 닫힘'})", flush=True)
     return {"logged_in": logged_in}
 
 
