@@ -163,32 +163,46 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
         if not block.get("hasNext"):
             break
 
-    # 2) Cloudflare 403 시 Playwright 세션에서 fetch
+    # 2) Cloudflare 403 시 Playwright 세션에서 www.musinsa.com 홈을 거쳐 JSON fetch
     if not direct_ok and use_browser_fallback:
         from playwright.sync_api import sync_playwright
 
-        print("[목록] Cloudflare 우회를 위해 로컬 브라우저로 목록을 불러옵니다...", flush=True)
+        print("[목록] 로컬 브라우저 세션으로 체험단 목록을 불러옵니다...", flush=True)
         all_items = []
         with sync_playwright() as p:
             ctx = _launch_context(p, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto("https://www.musinsa.com/preuser/main", wait_until="domcontentloaded")
-            for _ in range(20):
-                body_text = page.evaluate("() => document.body ? document.body.innerText.slice(0, 200) : ''")
-                if "보안 확인" not in body_text and "잠시만 기다리십시오" not in page.title():
-                    break
-                time.sleep(1)
+            page.goto("https://www.musinsa.com/main/musinsa/recommend", wait_until="domcontentloaded")
+            time.sleep(2)
             for page_idx in range(max_pages):
                 res = page.evaluate(
                     f"""async () => {{
-                        const r = await fetch('https://www.musinsa.com/preuser/main?page={page_idx}&size=50', {{ credentials: 'include' }});
-                        if (!r.ok) return null;
-                        return await r.json();
+                        try {{
+                            const r = await fetch('https://www.musinsa.com/preuser/main?page={page_idx}&size=50', {{
+                                credentials: 'include',
+                                headers: {{ 'Accept': 'application/json, text/plain, */*' }}
+                            }});
+                            const text = await r.text();
+                            if (!r.ok) return {{ ok: false, status: r.status, preview: text.slice(0, 200) }};
+                            try {{
+                                return {{ ok: true, json: JSON.parse(text) }};
+                            }} catch (e) {{
+                                return {{ ok: false, status: r.status, preview: text.slice(0, 200) }};
+                            }}
+                        }} catch (e) {{
+                            return {{ ok: false, status: 0, preview: String(e) }};
+                        }}
                     }}"""
                 )
-                if not res:
+                if not res or not res.get("ok"):
+                    status = (res or {}).get("status")
+                    preview = (res or {}).get("preview", "")
+                    print(f"[목록 오류] page={page_idx} status={status} preview={preview}", flush=True)
+                    if page_idx == 0:
+                        ctx.close()
+                        raise RuntimeError(f"목록 API 실패 (HTTP {status}): {preview[:120]}")
                     break
-                block = res.get("data", {})
+                block = (res.get("json") or {}).get("data", {})
                 items = block.get("content", [])
                 all_items.extend(items)
                 if not block.get("hasNext"):

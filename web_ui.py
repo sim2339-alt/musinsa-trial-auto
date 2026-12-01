@@ -235,9 +235,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({**st, "running": running, "logs": logs})
         elif path == "/api/events":
             try:
+                _append_log("[목록] 진행 중 체험단 불러오기 시작...")
                 events = musinsa_main.fetch_preuser_events()
+                _append_log(f"[목록] 완료: {len(events)}건 불러옴")
                 self._send_json({"ok": True, "events": events})
             except Exception as exc:
+                _append_log(f"[목록 오류] {exc}")
                 self._send_json({"ok": False, "message": str(exc)}, status=500)
         else:
             self._send_json({"ok": False, "message": "not found"}, status=404)
