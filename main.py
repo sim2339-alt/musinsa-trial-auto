@@ -71,16 +71,31 @@ def get_login_status() -> dict:
 
 
 def _launch_context(p, headless: bool = False):
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    ctx = p.chromium.launch_persistent_context(
-        user_data_dir=str(PROFILE_DIR),
+    browser = p.chromium.launch(
         headless=headless,
-        locale="ko-KR",
-        timezone_id="Asia/Seoul",
-        user_agent=UA,
-        viewport={"width": 1280, "height": 900},
         args=["--disable-blink-features=AutomationControlled"],
     )
+    kwargs = {
+        "locale": "ko-KR",
+        "timezone_id": "Asia/Seoul",
+        "user_agent": UA,
+        "viewport": {"width": 1280, "height": 900},
+    }
+    if STATE_PATH.exists():
+        kwargs["storage_state"] = str(STATE_PATH)
+    ctx = browser.new_context(**kwargs)
+    orig_close = ctx.close
+
+    def _close_both():
+        try:
+            orig_close()
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+    ctx.close = _close_both
     return ctx
 
 
