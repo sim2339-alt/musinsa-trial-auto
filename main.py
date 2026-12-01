@@ -187,87 +187,144 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
     if not direct_ok and use_browser_fallback:
         from playwright.sync_api import sync_playwright
 
-        print("[목록] Chrome 창을 열어 무신사 페이지에서 목록을 불러옵니다...", flush=True)
+        print("[목록] Chrome 창을 열어 무신사 체험단 목록을 불러옵니다...", flush=True)
         all_items = []
+        captured_pages: dict[int, dict] = {}
+        captured_api_base: list[str] = []
+
         with sync_playwright() as p:
             ctx = _launch_context(p, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+            def _on_response(resp):
+                try:
+                    u = resp.url
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    if "json" in ct and "preuser" in u and resp.status == 200:
+                        data = resp.json()
+                        if isinstance(data, dict) and isinstance((data.get("data") or {}).get("content"), list):
+                            captured_pages[0] = data
+                            if not captured_api_base:
+                                captured_api_base.append(u)
+                except Exception:
+                    pass
+
+            page.on("response", _on_response)
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+
+            print("[목록] 열린 Chrome 창에 '사람인지 확인' 체크박스가 뜨면 직접 한 번 클릭해 주세요.", flush=True)
+            page.goto("https://www.musinsa.com/preuser/main?page=0&size=50&gf=A", wait_until="domcontentloaded")
             try:
                 page.bring_to_front()
             except Exception:
                 pass
 
             first_json = None
-            # 먼저 일반 무신사 추천 페이지에서 동일 출처 fetch 시도
-            try:
-                page.goto("https://www.musinsa.com/main/musinsa/recommend", wait_until="domcontentloaded")
-                time.sleep(2)
-                res = page.evaluate(
-                    """async () => {
-                        try {
-                            const r = await fetch('https://www.musinsa.com/preuser/main?page=0&size=50', {
-                                credentials: 'include',
-                                headers: { 'Accept': 'application/json, text/plain, */*' }
-                            });
-                            const t = await r.text();
-                            if (!r.ok) return { ok: false, status: r.status, preview: t.slice(0, 200) };
-                            return { ok: true, json: JSON.parse(t) };
-                        } catch (e) {
-                            return { ok: false, status: 0, preview: String(e) };
-                        }
-                    }"""
-                )
-                if res and res.get("ok"):
-                    first_json = res.get("json")
-                    print("[목록] 무신사 홈 세션으로 목록 수신 성공!", flush=True)
-                else:
-                    print(f"[목록] 홈 fetch 응답({res.get('status') if res else '?'}) -> 체험단 주소로 직접 이동해 보안 확인을 진행합니다.", flush=True)
-            except Exception as exc:
-                print(f"[목록] 홈 이동 중 예외({exc}) -> 직접 이동합니다.", flush=True)
-
-            if not first_json:
-                print("[목록] 열린 Chrome 창에 '사람인지 확인' 체크박스가 뜨면 직접 한 번 클릭해 주세요.", flush=True)
-                page.goto("https://www.musinsa.com/preuser/main?page=0&size=50", wait_until="domcontentloaded")
+            for _ in range(45):
+                if page.is_closed():
+                    break
+                if 0 in captured_pages:
+                    first_json = captured_pages[0]
+                    print("[목록] 네트워크 응답에서 체험단 JSON을 바로 수신했습니다!", flush=True)
+                    break
                 try:
-                    page.bring_to_front()
+                    title = page.title()
+                    body_text = page.evaluate("() => document.body ? document.body.innerText.trim() : ''")
                 except Exception:
-                    pass
-
-                for _ in range(45):
-                    if page.is_closed():
-                        break
-                    try:
-                        title = page.title()
-                        body_text = page.evaluate("() => document.body ? document.body.innerText.trim() : ''")
-                    except Exception:
-                        time.sleep(1)
-                        continue
-                    if body_text.startswith("{") and '"data"' in body_text:
-                        try:
-                            first_json = json.loads(body_text)
-                            break
-                        except Exception:
-                            pass
-                    if "Just a moment" not in title and "잠시만" not in title and "보안 확인" not in body_text:
-                        res = page.evaluate(
-                            """async () => {
-                                try {
-                                    const r = await fetch('https://www.musinsa.com/preuser/main?page=0&size=50', {
-                                        credentials: 'include',
-                                        headers: { 'Accept': 'application/json, text/plain, */*' }
-                                    });
-                                    const t = await r.text();
-                                    if (!r.ok) return { ok: false, status: r.status, preview: t.slice(0, 200) };
-                                    return { ok: true, json: JSON.parse(t) };
-                                } catch (e) {
-                                    return { ok: false, status: 0, preview: String(e) };
-                                }
-                            }"""
-                        )
-                        if res and res.get("ok"):
-                            first_json = res.get("json")
-                            break
                     time.sleep(1)
+                    continue
+                if body_text.startswith("{") and '"data"' in body_text:
+                    try:
+                        first_json = json.loads(body_text)
+                        break
+                    except Exception:
+                        pass
+                if "Just a moment" not in title and "잠시만" not in title and "보안 확인" not in body_text and "체험단" in body_text:
+                    # 페이지가 정상 로드됐으면 ctx.request(쿠키 공유)로 JSON 엔드포인트 직접 호출
+                    try:
+                        r = ctx.request.get(
+                            "https://www.musinsa.com/preuser/main?page=0&size=50&gf=A",
+                            headers={"Accept": "application/json"},
+                        )
+                        if r.ok:
+                            txt = r.text()
+                            if txt.lstrip().startswith("{"):
+                                first_json = json.loads(txt)
+                                print("[목록] 세션 쿠키 기반 JSON API 수신 성공!", flush=True)
+                                break
+                    except Exception:
+                        pass
+                    # 그래도 HTML만 오면 DOM 카드에서 직접 추출
+                    dom_items = page.evaluate(
+                        """() => {
+                            const cards = [];
+                            const links = document.querySelectorAll('a[href*="/preuser/events/"]');
+                            const seen = new Set();
+                            for (const a of links) {
+                                const href = a.getAttribute('href') || '';
+                                const m = href.match(/\\/preuser\\/events\\/(\\d+)/);
+                                if (!m) continue;
+                                const id = parseInt(m[1], 10);
+                                if (seen.has(id)) continue;
+                                seen.add(id);
+                                const text = (a.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                                const img = a.querySelector('img');
+                                const imgSrc = img ? (img.getAttribute('src') || img.getAttribute('data-src') || '') : '';
+                                cards.push({ id, text, imgSrc });
+                            }
+                            return cards;
+                        }"""
+                    )
+                    if dom_items and len(dom_items) > 0:
+                        print(f"[목록] 화면 카드에서 {len(dom_items)}건 직접 추출 성공!", flush=True)
+                        converted = []
+                        for c in dom_items:
+                            lines = c.get("text") or []
+                            end_date = ""
+                            rec_cnt = 0
+                            app_cnt = 0
+                            brand = ""
+                            name = ""
+                            import re as _re
+                            rest = []
+                            for ln in lines:
+                                dm = _re.match(r"D-(\d+)", ln)
+                                if dm:
+                                    end_date = ln
+                                    continue
+                                if "명 신청" in ln:
+                                    nums = _re.findall(r"[\d,]+", ln)
+                                    if nums:
+                                        app_cnt = int(nums[0].replace(",", ""))
+                                    continue
+                                if "명 모집" in ln:
+                                    nums = _re.findall(r"[\d,]+", ln)
+                                    if nums:
+                                        rec_cnt = int(nums[0].replace(",", ""))
+                                    continue
+                                rest.append(ln)
+                            if len(rest) >= 2:
+                                brand = rest[0]
+                                name = " ".join(rest[1:])
+                            elif len(rest) == 1:
+                                name = rest[0]
+                            converted.append({
+                                "id": c["id"],
+                                "state": "OPEN",
+                                "name": name,
+                                "brand": {"name": brand},
+                                "startDate": "",
+                                "endDate": end_date,
+                                "recruitmentCount": rec_cnt,
+                                "applicantsCount": app_cnt,
+                                "mainImage": c.get("imgSrc") or "",
+                            })
+                        first_json = {"data": {"content": converted, "hasNext": False}}
+                        break
+                time.sleep(1)
 
             if not first_json:
                 try:
@@ -284,26 +341,18 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
             for page_idx in range(1, max_pages):
                 if not has_next:
                     break
-                res = page.evaluate(
-                    f"""async () => {{
-                        try {{
-                            const r = await fetch('https://www.musinsa.com/preuser/main?page={page_idx}&size=50', {{
-                                credentials: 'include',
-                                headers: {{ 'Accept': 'application/json, text/plain, */*' }}
-                            }});
-                            const text = await r.text();
-                            if (!r.ok) return {{ ok: false, status: r.status, preview: text.slice(0, 200) }};
-                            return {{ ok: true, json: JSON.parse(text) }};
-                        }} catch (e) {{
-                            return {{ ok: false, status: 0, preview: String(e) }};
-                        }}
-                    }}"""
-                )
-                if not res or not res.get("ok"):
+                try:
+                    r = ctx.request.get(
+                        f"https://www.musinsa.com/preuser/main?page={page_idx}&size=50&gf=A",
+                        headers={"Accept": "application/json"},
+                    )
+                    if not r.ok or not r.text().lstrip().startswith("{"):
+                        break
+                    block = (json.loads(r.text())).get("data", {})
+                    all_items.extend(block.get("content", []))
+                    has_next = bool(block.get("hasNext"))
+                except Exception:
                     break
-                block = (res.get("json") or {}).get("data", {})
-                all_items.extend(block.get("content", []))
-                has_next = bool(block.get("hasNext"))
             try:
                 ctx.storage_state(path=str(STATE_PATH))
             except Exception:
