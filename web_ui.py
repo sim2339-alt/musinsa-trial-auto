@@ -129,6 +129,7 @@ HTML_PAGE = """<!doctype html>
 
 <script>
 let eventsData = [];
+let wasRunning = false;
 
 async function api(path, method='GET', body=null) {
   const opt = { method, headers: {} };
@@ -148,6 +149,10 @@ async function refreshStatus() {
     box.textContent = s.logs.join('\\n');
     box.scrollTop = box.scrollHeight;
   }
+  if (wasRunning && !s.running) {
+    await fetchCachedEvents();
+  }
+  wasRunning = !!s.running;
 }
 
 async function openLogin() {
@@ -164,15 +169,20 @@ async function stopProc() {
   await api('/api/stop', 'POST');
 }
 
-async function loadEvents() {
-  document.getElementById('evBody').innerHTML = '<tr><td colspan="6" class="muted">불러오는 중... (Cloudflare 통과 시 브라우저가 잠시 열릴 수 있습니다)</td></tr>';
+async function fetchCachedEvents() {
   const r = await api('/api/events');
-  if (!r.ok) {
-    document.getElementById('evBody').innerHTML = '<tr><td colspan="6" class="muted">실패: ' + (r.message || '') + '</td></tr>';
-    return;
+  if (r.ok && Array.isArray(r.events)) {
+    eventsData = r.events;
+    renderEvents();
   }
-  eventsData = r.events || [];
-  renderEvents();
+}
+
+async function loadEvents() {
+  document.getElementById('evBody').innerHTML = '<tr><td colspan="6" class="muted">목록 불러오기 실행 중... 위 실행 로그와 열린 Chrome 창을 확인해 주세요.</td></tr>';
+  const r = await api('/api/list', 'POST');
+  if (!r.ok) {
+    alert(r.message || '실행 실패');
+  }
 }
 
 function renderEvents() {
@@ -234,14 +244,16 @@ class Handler(BaseHTTPRequestHandler):
                 logs = list(_LOGS)
             self._send_json({**st, "running": running, "logs": logs})
         elif path == "/api/events":
-            try:
-                _append_log("[목록] 진행 중 체험단 불러오기 시작...")
-                events = musinsa_main.fetch_preuser_events()
-                _append_log(f"[목록] 완료: {len(events)}건 불러옴")
-                self._send_json({"ok": True, "events": events})
-            except Exception as exc:
-                _append_log(f"[목록 오류] {exc}")
-                self._send_json({"ok": False, "message": str(exc)}, status=500)
+            cache_path = BASE_DIR / "dumps" / "events_cache.json"
+            if cache_path.exists():
+                try:
+                    events = json.loads(cache_path.read_text(encoding="utf-8"))
+                    self._send_json({"ok": True, "events": events})
+                    return
+                except Exception as exc:
+                    self._send_json({"ok": False, "message": str(exc)}, status=500)
+                    return
+            self._send_json({"ok": True, "events": []})
         else:
             self._send_json({"ok": False, "message": "not found"}, status=404)
 
@@ -260,6 +272,10 @@ class Handler(BaseHTTPRequestHandler):
             if accounts:
                 args.extend(["--login-id", accounts[0]])
             ok, msg = _run_subprocess(args)
+            self._send_json({"ok": ok, "message": msg})
+        elif path == "/api/list":
+            cache_path = BASE_DIR / "dumps" / "events_cache.json"
+            ok, msg = _run_subprocess(["--list", "--out", str(cache_path)])
             self._send_json({"ok": ok, "message": msg})
         elif path == "/api/inspect":
             args = ["--inspect"]

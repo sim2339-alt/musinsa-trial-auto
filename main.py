@@ -187,51 +187,87 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
     if not direct_ok and use_browser_fallback:
         from playwright.sync_api import sync_playwright
 
-        print("[목록] 브라우저로 보안 확인을 통과한 뒤 목록을 불러옵니다...", flush=True)
-        print("[목록] 열린 Chrome 창에 '사람인지 확인' 체크박스가 뜨면 직접 한 번 클릭해 주세요.", flush=True)
+        print("[목록] Chrome 창을 열어 무신사 페이지에서 목록을 불러옵니다...", flush=True)
         all_items = []
         with sync_playwright() as p:
             ctx = _launch_context(p, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto("https://www.musinsa.com/preuser/main?page=0&size=50", wait_until="domcontentloaded")
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
 
             first_json = None
-            for _ in range(45):
-                if page.is_closed():
-                    break
+            # 먼저 일반 무신사 추천 페이지에서 동일 출처 fetch 시도
+            try:
+                page.goto("https://www.musinsa.com/main/musinsa/recommend", wait_until="domcontentloaded")
+                time.sleep(2)
+                res = page.evaluate(
+                    """async () => {
+                        try {
+                            const r = await fetch('https://www.musinsa.com/preuser/main?page=0&size=50', {
+                                credentials: 'include',
+                                headers: { 'Accept': 'application/json, text/plain, */*' }
+                            });
+                            const t = await r.text();
+                            if (!r.ok) return { ok: false, status: r.status, preview: t.slice(0, 200) };
+                            return { ok: true, json: JSON.parse(t) };
+                        } catch (e) {
+                            return { ok: false, status: 0, preview: String(e) };
+                        }
+                    }"""
+                )
+                if res and res.get("ok"):
+                    first_json = res.get("json")
+                    print("[목록] 무신사 홈 세션으로 목록 수신 성공!", flush=True)
+                else:
+                    print(f"[목록] 홈 fetch 응답({res.get('status') if res else '?'}) -> 체험단 주소로 직접 이동해 보안 확인을 진행합니다.", flush=True)
+            except Exception as exc:
+                print(f"[목록] 홈 이동 중 예외({exc}) -> 직접 이동합니다.", flush=True)
+
+            if not first_json:
+                print("[목록] 열린 Chrome 창에 '사람인지 확인' 체크박스가 뜨면 직접 한 번 클릭해 주세요.", flush=True)
+                page.goto("https://www.musinsa.com/preuser/main?page=0&size=50", wait_until="domcontentloaded")
                 try:
-                    title = page.title()
-                    body_text = page.evaluate("() => document.body ? document.body.innerText.trim() : ''")
+                    page.bring_to_front()
                 except Exception:
-                    time.sleep(1)
-                    continue
-                if body_text.startswith("{") and '"data"' in body_text:
+                    pass
+
+                for _ in range(45):
+                    if page.is_closed():
+                        break
                     try:
-                        first_json = json.loads(body_text)
-                        break
+                        title = page.title()
+                        body_text = page.evaluate("() => document.body ? document.body.innerText.trim() : ''")
                     except Exception:
-                        pass
-                if "Just a moment" not in title and "잠시만" not in title and "보안 확인" not in body_text:
-                    # HTML 페이지가 열렸다면 동일 출처 fetch 시도
-                    res = page.evaluate(
-                        """async () => {
-                            try {
-                                const r = await fetch('https://www.musinsa.com/preuser/main?page=0&size=50', {
-                                    credentials: 'include',
-                                    headers: { 'Accept': 'application/json, text/plain, */*' }
-                                });
-                                const t = await r.text();
-                                if (!r.ok) return { ok: false, status: r.status, preview: t.slice(0, 200) };
-                                return { ok: true, json: JSON.parse(t) };
-                            } catch (e) {
-                                return { ok: false, status: 0, preview: String(e) };
-                            }
-                        }"""
-                    )
-                    if res and res.get("ok"):
-                        first_json = res.get("json")
-                        break
-                time.sleep(1)
+                        time.sleep(1)
+                        continue
+                    if body_text.startswith("{") and '"data"' in body_text:
+                        try:
+                            first_json = json.loads(body_text)
+                            break
+                        except Exception:
+                            pass
+                    if "Just a moment" not in title and "잠시만" not in title and "보안 확인" not in body_text:
+                        res = page.evaluate(
+                            """async () => {
+                                try {
+                                    const r = await fetch('https://www.musinsa.com/preuser/main?page=0&size=50', {
+                                        credentials: 'include',
+                                        headers: { 'Accept': 'application/json, text/plain, */*' }
+                                    });
+                                    const t = await r.text();
+                                    if (!r.ok) return { ok: false, status: r.status, preview: t.slice(0, 200) };
+                                    return { ok: true, json: JSON.parse(t) };
+                                } catch (e) {
+                                    return { ok: false, status: 0, preview: String(e) };
+                                }
+                            }"""
+                        )
+                        if res and res.get("ok"):
+                            first_json = res.get("json")
+                            break
+                    time.sleep(1)
 
             if not first_json:
                 try:
@@ -410,6 +446,7 @@ def main():
     parser.add_argument("--login", action="store_true", help="무신사 로그인 창 열기")
     parser.add_argument("--login-id", type=str, default=None, help="로그인 아이디 자동 입력")
     parser.add_argument("--list", action="store_true", help="진행 중 체험단 목록 출력")
+    parser.add_argument("--out", type=str, default=None, help="--list 결과를 저장할 JSON 파일 경로")
     parser.add_argument("--inspect", action="store_true", help="응모 화면 DOM/네트워크 수집기 실행")
     parser.add_argument("--event-id", type=int, default=None, help="특정 체험단 ID로 바로 이동")
     args = parser.parse_args()
@@ -420,7 +457,13 @@ def main():
         run_inspect(event_id=args.event_id)
     elif args.list:
         items = fetch_preuser_events()
-        print(json.dumps(items, ensure_ascii=False, indent=2))
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"[목록] 완료: {len(items)}건 저장됨 ({out_p.name})", flush=True)
+        else:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
     else:
         parser.print_help()
 
