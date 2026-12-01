@@ -71,10 +71,14 @@ def get_login_status() -> dict:
 
 
 def _launch_context(p, headless: bool = False):
-    browser = p.chromium.launch(
-        headless=headless,
-        args=["--disable-blink-features=AutomationControlled"],
-    )
+    launch_kwargs = {
+        "headless": headless,
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    try:
+        browser = p.chromium.launch(channel="chrome", **launch_kwargs)
+    except Exception:
+        browser = p.chromium.launch(**launch_kwargs)
     kwargs = {
         "locale": "ko-KR",
         "timezone_id": "Asia/Seoul",
@@ -178,18 +182,70 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
         if not block.get("hasNext"):
             break
 
-    # 2) Cloudflare 403 시 Playwright 세션에서 www.musinsa.com 홈을 거쳐 JSON fetch
+    # 2) Cloudflare 403 시 실제 Chrome으로 /preuser/main에 직접 들어가 cf_clearance 통과 후 읽기
     if not direct_ok and use_browser_fallback:
         from playwright.sync_api import sync_playwright
 
-        print("[목록] 로컬 브라우저 세션으로 체험단 목록을 불러옵니다...", flush=True)
+        print("[목록] 브라우저로 /preuser/main 보안 확인을 통과한 뒤 목록을 불러옵니다...", flush=True)
         all_items = []
         with sync_playwright() as p:
             ctx = _launch_context(p, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto("https://www.musinsa.com/main/musinsa/recommend", wait_until="domcontentloaded")
-            time.sleep(2)
-            for page_idx in range(max_pages):
+            page.goto("https://www.musinsa.com/preuser/main?page=0&size=50", wait_until="domcontentloaded")
+
+            first_json = None
+            for _ in range(30):
+                if page.is_closed():
+                    break
+                try:
+                    title = page.title()
+                    body_text = page.evaluate("() => document.body ? document.body.innerText.trim() : ''")
+                except Exception:
+                    time.sleep(1)
+                    continue
+                if body_text.startswith("{") and '"data"' in body_text:
+                    try:
+                        first_json = json.loads(body_text)
+                        break
+                    except Exception:
+                        pass
+                if "Just a moment" not in title and "잠시만" not in title and "보안 확인" not in body_text:
+                    # HTML 페이지가 열렸다면 동일 출처 fetch 시도
+                    res = page.evaluate(
+                        """async () => {
+                            try {
+                                const r = await fetch('https://www.musinsa.com/preuser/main?page=0&size=50', {
+                                    credentials: 'include',
+                                    headers: { 'Accept': 'application/json, text/plain, */*' }
+                                });
+                                const t = await r.text();
+                                if (!r.ok) return { ok: false, status: r.status, preview: t.slice(0, 200) };
+                                return { ok: true, json: JSON.parse(t) };
+                            } catch (e) {
+                                return { ok: false, status: 0, preview: String(e) };
+                            }
+                        }"""
+                    )
+                    if res and res.get("ok"):
+                        first_json = res.get("json")
+                        break
+                time.sleep(1)
+
+            if not first_json:
+                try:
+                    preview = page.evaluate("() => document.body ? document.body.innerText.slice(0, 200) : ''")
+                except Exception:
+                    preview = ""
+                ctx.close()
+                raise RuntimeError(f"Cloudflare 보안 확인 시간 초과 또는 목록 JSON 수신 실패: {preview[:120]}")
+
+            block0 = first_json.get("data", {})
+            all_items.extend(block0.get("content", []))
+            has_next = bool(block0.get("hasNext"))
+
+            for page_idx in range(1, max_pages):
+                if not has_next:
+                    break
                 res = page.evaluate(
                     f"""async () => {{
                         try {{
@@ -199,29 +255,17 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
                             }});
                             const text = await r.text();
                             if (!r.ok) return {{ ok: false, status: r.status, preview: text.slice(0, 200) }};
-                            try {{
-                                return {{ ok: true, json: JSON.parse(text) }};
-                            }} catch (e) {{
-                                return {{ ok: false, status: r.status, preview: text.slice(0, 200) }};
-                            }}
+                            return {{ ok: true, json: JSON.parse(text) }};
                         }} catch (e) {{
                             return {{ ok: false, status: 0, preview: String(e) }};
                         }}
                     }}"""
                 )
                 if not res or not res.get("ok"):
-                    status = (res or {}).get("status")
-                    preview = (res or {}).get("preview", "")
-                    print(f"[목록 오류] page={page_idx} status={status} preview={preview}", flush=True)
-                    if page_idx == 0:
-                        ctx.close()
-                        raise RuntimeError(f"목록 API 실패 (HTTP {status}): {preview[:120]}")
                     break
                 block = (res.get("json") or {}).get("data", {})
-                items = block.get("content", [])
-                all_items.extend(items)
-                if not block.get("hasNext"):
-                    break
+                all_items.extend(block.get("content", []))
+                has_next = bool(block.get("hasNext"))
             try:
                 ctx.storage_state(path=str(STATE_PATH))
             except Exception:
