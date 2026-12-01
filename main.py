@@ -70,7 +70,7 @@ def get_login_status() -> dict:
         return {"logged_in": False, "cookies": 0}
 
 
-def _launch_context(p, headless: bool = False):
+def _launch_context(p, headless: bool = False, mobile: bool = False):
     launch_kwargs = {
         "headless": headless,
         "ignore_default_args": ["--enable-automation"],
@@ -80,11 +80,25 @@ def _launch_context(p, headless: bool = False):
         browser = p.chromium.launch(channel="chrome", **launch_kwargs)
     except Exception:
         browser = p.chromium.launch(**launch_kwargs)
-    kwargs = {
-        "locale": "ko-KR",
-        "timezone_id": "Asia/Seoul",
-        "viewport": {"width": 1280, "height": 900},
-    }
+    if mobile:
+        kwargs = {
+            "locale": "ko-KR",
+            "timezone_id": "Asia/Seoul",
+            "viewport": {"width": 412, "height": 915},
+            "is_mobile": True,
+            "has_touch": True,
+            "user_agent": (
+                "Mozilla/5.0 (Linux; Android 14; SM-S928N Build/UP1A.231005.007; wv) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
+                "Chrome/131.0.0.0 Mobile Safari/537.36 MusinsaApp/5.0"
+            ),
+        }
+    else:
+        kwargs = {
+            "locale": "ko-KR",
+            "timezone_id": "Asia/Seoul",
+            "viewport": {"width": 1280, "height": 900},
+        }
     if STATE_PATH.exists():
         kwargs["storage_state"] = str(STATE_PATH)
     ctx = browser.new_context(**kwargs)
@@ -402,11 +416,11 @@ def run_inspect(event_id: int | None = None, timeout_sec: int = 300) -> str:
         if event_id
         else "https://www.musinsa.com/preuser/main"
     )
-    print(f"[수집] 브라우저를 엽니다: {target_url}", flush=True)
+    print(f"[수집] 브라우저를 엽니다(모바일 웹뷰 모드): {target_url}", flush=True)
     print("[수집] 열린 브라우저에서 체험단 1건을 직접 클릭해 '브랜드 좋아요 -> 옵션 선택 -> 신청하기'까지 진행한 뒤 창을 닫아 주세요!", flush=True)
 
     with sync_playwright() as p:
-        ctx = _launch_context(p, headless=False)
+        ctx = _launch_context(p, headless=False, mobile=True)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
         def on_request(req):
