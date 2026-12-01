@@ -73,6 +73,7 @@ def get_login_status() -> dict:
 def _launch_context(p, headless: bool = False):
     launch_kwargs = {
         "headless": headless,
+        "ignore_default_args": ["--enable-automation"],
         "args": ["--disable-blink-features=AutomationControlled"],
     }
     try:
@@ -82,12 +83,12 @@ def _launch_context(p, headless: bool = False):
     kwargs = {
         "locale": "ko-KR",
         "timezone_id": "Asia/Seoul",
-        "user_agent": UA,
         "viewport": {"width": 1280, "height": 900},
     }
     if STATE_PATH.exists():
         kwargs["storage_state"] = str(STATE_PATH)
     ctx = browser.new_context(**kwargs)
+    ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
     orig_close = ctx.close
 
     def _close_both():
@@ -182,11 +183,12 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
         if not block.get("hasNext"):
             break
 
-    # 2) Cloudflare 403 시 실제 Chrome으로 /preuser/main에 직접 들어가 cf_clearance 통과 후 읽기
+    # 2) Cloudflare 403 시 실제 Chrome으로 챌린지 통과 후 읽기
     if not direct_ok and use_browser_fallback:
         from playwright.sync_api import sync_playwright
 
-        print("[목록] 브라우저로 /preuser/main 보안 확인을 통과한 뒤 목록을 불러옵니다...", flush=True)
+        print("[목록] 브라우저로 보안 확인을 통과한 뒤 목록을 불러옵니다...", flush=True)
+        print("[목록] 열린 Chrome 창에 '사람인지 확인' 체크박스가 뜨면 직접 한 번 클릭해 주세요.", flush=True)
         all_items = []
         with sync_playwright() as p:
             ctx = _launch_context(p, headless=False)
@@ -194,7 +196,7 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
             page.goto("https://www.musinsa.com/preuser/main?page=0&size=50", wait_until="domcontentloaded")
 
             first_json = None
-            for _ in range(30):
+            for _ in range(45):
                 if page.is_closed():
                     break
                 try:
