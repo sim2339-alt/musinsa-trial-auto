@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -35,17 +36,63 @@ def _suggest_size(name: str, brand: str, rules: dict | None) -> dict:
         return {"target": "", "category": "", "size": "", "assumed": False}
 
 
-def load_config() -> dict:
+# 자동 신청 요청 기본값. config.json(config.yeob2.json 등)의 "apply" 항목으로 덮어쓸 수 있다.
+# endpoint_template 은 공개 자료로 확인된 값이 아니라 **가설**이다. dumps 를 분석해
+# inspect_parser.py 1순위 후보의 URL 로 바꿔 넣는 것이 정확하다.
+DEFAULT_APPLY = {
+    "method": "POST",
+    "endpoint_template": "https://www.musinsa.com/preuser/events/{event_id}/apply",
+    "detail_url_template": "https://www.musinsa.com/preuser/events/{event_id}",
+    "headers": {
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://www.musinsa.com",
+        "Referer": "https://www.musinsa.com/preuser/events/{event_id}",
+    },
+    "body_template": {
+        "eventId": "{event_id}",
+        "productId": "{product_id}",
+        "optionItemNo": "{option_item_no}",
+    },
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """dict 안쪽까지 합친다(설정 파일에 일부 항목만 있어도 기본값이 살아남게)."""
+    merged = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def resolve_config_path(config_path: str | os.PathLike | None = None,
+                        profile: str | None = None) -> Path:
+    """--config 경로 또는 --profile 이름(config.<profile>.json)을 실제 경로로 바꾼다."""
+    if config_path:
+        return Path(config_path)
+    if profile:
+        return BASE_DIR / f"config.{profile}.json"
+    return CONFIG_PATH
+
+
+def load_config(path: str | os.PathLike | None = None) -> dict:
     defaults = {
         "deny_categories": ["BEAUTY"],
         "deny_keywords": [],
         "preferred_sizes": ["L", "XL", "100", "105", "32", "33", "34", "FREE", "F"],
         "max_ratio": 0,
+        "apply": dict(DEFAULT_APPLY),
     }
-    if CONFIG_PATH.exists():
+    config_file = Path(path) if path else CONFIG_PATH
+    if config_file.exists():
         try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            defaults.update({k: v for k, v in data.items() if not k.startswith("_")})
+            data = json.loads(config_file.read_text(encoding="utf-8"))
+            defaults = _deep_merge(
+                defaults, {k: v for k, v in data.items() if not k.startswith("_")}
+            )
         except Exception:
             pass
     return defaults
@@ -193,8 +240,9 @@ def _fetch_json_direct(url: str) -> dict | None:
         return None
 
 
-def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) -> list[dict]:
-    cfg = load_config()
+def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True,
+                         config_path: str | os.PathLike | None = None) -> list[dict]:
+    cfg = load_config(config_path)
     deny_kw = [k.lower() for k in cfg.get("deny_keywords", [])]
     all_items: list[dict] = []
 
@@ -445,11 +493,16 @@ def run_inspect(event_id: int | None = None, timeout_sec: int = 300) -> str:
 
         def on_request(req):
             if req.resource_type in {"xhr", "fetch"} and "musinsa.com" in req.url:
+                try:
+                    headers = _mask_headers(req.headers)
+                except Exception:
+                    headers = {}
                 entry = {
                     "ts": datetime.now().isoformat(timespec="seconds"),
                     "method": req.method,
                     "url": req.url,
-                    "post_data": req.post_data[:2000] if req.post_data else None,
+                    "headers": headers,
+                    "post_data": req.post_data[:4000] if req.post_data else None,
                 }
                 network_logs.append(entry)
                 if req.method != "GET":
@@ -524,22 +577,406 @@ def run_inspect(event_id: int | None = None, timeout_sec: int = 300) -> str:
     return str(out_path)
 
 
-def main():
+# ---------------------------------------------------------------------------
+# 자동 신청(--apply) 뼈대
+# ---------------------------------------------------------------------------
+SENSITIVE_WORDS = (
+    "cookie", "authorization", "token", "secret", "password", "passwd",
+    "session", "otp", "csrf", "xsrf",
+)
+
+_SHOULD_KEEP_HEADERS = {
+    "content-type", "accept", "origin", "referer", "user-agent", "x-requested-with",
+}
+
+
+def _mask_headers(headers: dict, limit: int = 80) -> dict:
+    """기록·출력용 헤더. 쿠키·인증 값은 지우고, 업무에 필요한 헤더만 남긴다."""
+    kept = {}
+    for name, value in (headers or {}).items():
+        low = str(name).lower()
+        text = "" if value is None else str(value)
+        if any(word in low for word in SENSITIVE_WORDS):
+            kept[name] = "***"
+            continue
+        if low in _SHOULD_KEEP_HEADERS or low.startswith("x-"):
+            kept[name] = text[:limit]
+    return kept
+
+
+def _norm_size(value) -> str:
+    return "".join(str(value or "").split()).upper()
+
+
+def resolve_option(detail: dict, size: str) -> dict:
+    """이벤트 상세 JSON 에서 요청 사이즈에 해당하는 옵션 항목을 찾는다.
+
+    반환: {"product_id", "unique_id", "option_item_no", "managed_code",
+           "size_code", "size_name", "out_of_stock", "available"}
+    없으면 ValueError(선택 가능한 사이즈 목록 포함).
+    """
+    data = detail.get("data", detail) if isinstance(detail, dict) else {}
+    # 대표 상품(isRepresentative)을 먼저 보고, 색상별 상품이 여러 개일 때 엉뚱한 상품을 잡지 않게 한다.
+    products = sorted(
+        data.get("products") or [],
+        key=lambda product: 0 if product.get("isRepresentative") else 1,
+    )
+    wanted = _norm_size(size)
+    labels: list[str] = []
+    exact = None
+    partial = None
+    for product in products:
+        for item in product.get("optionItems") or []:
+            values = item.get("optionValues") or []
+            label = " / ".join(
+                str(v.get("name") or v.get("code") or "") for v in values
+            ).strip(" /")
+            if label and label not in labels:
+                labels.append(label)
+            for value in values:
+                code = _norm_size(value.get("code") or value.get("name"))
+                if not code:
+                    continue
+                if code == wanted and exact is None:
+                    exact = (product, item, value)
+                elif (
+                    partial is None
+                    and wanted.startswith(code)
+                    and (code.isdigit() or len(code) >= 2)
+                ):
+                    # 요청값이 더 자세할 때만 허용: "100(4세)" → "100"
+                    partial = (product, item, value)
+    hit = exact or partial
+    if not hit:
+        raise ValueError(
+            f"'{size}' 사이즈 옵션을 찾지 못했습니다. 선택 가능: "
+            + (", ".join(labels[:40]) if labels else "없음")
+        )
+    product, item, value = hit
+    return {
+        "product_id": product.get("productId"),
+        "unique_id": product.get("uniqueId"),
+        "option_item_no": item.get("no"),
+        "managed_code": item.get("managedCode"),
+        "size_code": value.get("code"),
+        "size_name": value.get("name"),
+        "out_of_stock": bool(item.get("outOfStock")),
+        "available": labels,
+    }
+
+
+def _fill(template: str, mapping: dict) -> str:
+    text = str(template)
+    for key, value in mapping.items():
+        text = text.replace("{" + key + "}", str(value))
+    return text
+
+
+def build_apply_request(event_id, size: str, detail: dict | None = None,
+                        cfg: dict | None = None, product_id=None) -> dict:
+    """신청 요청 명세를 만든다(전송은 하지 않는다).
+
+    반환: {"method", "url", "headers", "json", "ready"(옵션 확정 여부),
+           "option", "error"}
+    """
+    cfg = cfg or load_config()
+    apply_cfg = _deep_merge(DEFAULT_APPLY, cfg.get("apply") or {})
+    option = None
+    error = None
+    if detail:
+        try:
+            option = resolve_option(detail, size)
+        except ValueError as exc:
+            error = str(exc)
+
+    mapping = {
+        "event_id": int(event_id),
+        "size": size,
+        "product_id": (option or {}).get("product_id") or product_id or "{product_id}",
+        "option_item_no": (option or {}).get("option_item_no") or "{option_item_no}",
+        "unique_id": (option or {}).get("unique_id") or "{unique_id}",
+    }
+    headers = {
+        name: _fill(value, mapping)
+        for name, value in (apply_cfg.get("headers") or {}).items()
+    }
+    body = {
+        key: _fill(value, mapping) if isinstance(value, str) else value
+        for key, value in (apply_cfg.get("body_template") or {}).items()
+    }
+    ready = option is not None and "{option_item_no}" not in json.dumps(body)
+    return {
+        "method": (apply_cfg.get("method") or "POST").upper(),
+        "url": _fill(apply_cfg.get("endpoint_template") or "", mapping),
+        "headers": headers,
+        "json": body,
+        "ready": ready,
+        "option": option,
+        "error": error,
+    }
+
+
+def validate_apply_args(event_id, size) -> list[str]:
+    """--apply 인자 검증. 문제 메시지 목록을 돌려준다(비어 있으면 정상)."""
+    errors = []
+    if event_id is None or str(event_id).strip() == "":
+        errors.append("--event 값이 필요합니다 (체험단 ID, 예: --event 51108)")
+    else:
+        try:
+            value = int(str(event_id).strip())
+            if value <= 0:
+                errors.append(f"--event 값이 올바르지 않습니다: {event_id!r} (양의 정수)")
+        except (TypeError, ValueError):
+            errors.append(f"--event 값이 올바르지 않습니다: {event_id!r} (숫자 이벤트 ID)")
+    if not size or not str(size).strip():
+        errors.append("--size 값이 필요합니다 (예: L, 32, 260, M, 100)")
+    return errors
+
+
+def _slim_response(body: str, content_type: str) -> dict:
+    """응답 본문을 로그로 남길 형태로 줄인다(스크린샷 없이 문자열만)."""
+    text = body or ""
+    ct = (content_type or "").lower()
+    info = {"content_type": content_type or "", "text": "", "error_hint": ""}
+    if "json" in ct or text.lstrip().startswith("{"):
+        try:
+            data = json.loads(text)
+            info["text"] = json.dumps(data, ensure_ascii=False)[:400]
+            message = ""
+            if isinstance(data, dict):
+                message = str(data.get("message") or data.get("errorMessage") or data.get("msg") or "")
+            if message:
+                info["error_hint"] = message[:200]
+            return info
+        except Exception:
+            pass
+    if "html" in ct or "<" in text[:200]:
+        plain = re.sub(r"<script.*?</script>", " ", text, flags=re.S | re.I)
+        plain = re.sub(r"<[^>]+>", " ", plain)
+        plain = re.sub(r"\s+", " ", plain).strip()
+        info["text"] = plain[:300]
+        for keyword in ("이미 신청", "마감", "레벨", "로그인", "불가", "오류", "실패", "제한"):
+            idx = plain.find(keyword)
+            if idx >= 0:
+                info["error_hint"] = plain[max(0, idx - 40): idx + 60]
+                break
+        return info
+    info["text"] = text.strip()[:300]
+    return info
+
+
+def fetch_event_detail(event_id, cfg: dict | None = None) -> dict | None:
+    """이벤트 상세 JSON 을 읽는다(공개 GET). 차단되면 None."""
+    cfg = cfg or load_config()
+    template = (cfg.get("apply") or {}).get("detail_url_template") \
+        or DEFAULT_APPLY["detail_url_template"]
+    url = _fill(template, {"event_id": int(event_id)})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"https://www.musinsa.com/preuser/events/{int(event_id)}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            detail = json.loads(resp.read().decode("utf-8"))
+        try:
+            DUMPS_DIR.mkdir(parents=True, exist_ok=True)
+            (DUMPS_DIR / f"event_{int(event_id)}.json").write_text(
+                json.dumps(detail, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+        return detail
+    except Exception:
+        return None
+
+
+def _post_with_session(request: dict, timeout: int = 20) -> dict:
+    """로그인 상태(musinsa_state.json 쿠키)로 POST 를 보낸다 (Playwright request 컨텍스트)."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        ctx = p.request.new_context(
+            storage_state=str(STATE_PATH) if STATE_PATH.exists() else None,
+            user_agent=UA,
+            timeout=timeout * 1000,
+        )
+        try:
+            resp = ctx.post(
+                request["url"],
+                headers=request.get("headers") or {},
+                data=json.dumps(request.get("json") or {}, ensure_ascii=False),
+            )
+            body = ""
+            try:
+                body = resp.text()
+            except Exception:
+                body = ""
+            return {
+                "status": resp.status,
+                "content_type": (resp.headers or {}).get("content-type", ""),
+                "body": body,
+            }
+        finally:
+            try:
+                ctx.dispose()
+            except Exception:
+                pass
+
+
+def _append_apply_log(record: dict) -> None:
+    try:
+        log_dir = BASE_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / f"apply_{datetime.now().strftime('%Y%m%d')}.jsonl"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def run_apply(event_id, size, send: bool = False,
+              config_path: str | os.PathLike | None = None,
+              detail_path: str | os.PathLike | None = None,
+              product_id=None, fetch_detail: bool = False,
+              timeout: int = 20) -> int:
+    """자동 신청 뼈대.
+
+    기본은 드라이런(요청 명세만 출력)이고, `--send` 일 때만 실제 POST 한다.
+    실패해도 스크린샷을 찍지 않고 상태코드·응답 요약·DOM/HTML 텍스트만 남긴다.
+    """
+    errors = validate_apply_args(event_id, size)
+    if errors:
+        for message in errors:
+            print(f"[신청] 입력 오류: {message}", flush=True)
+        return 2
+
+    event_id = int(str(event_id).strip())
+    cfg = load_config(config_path)
+    if config_path and not Path(config_path).exists():
+        print(f"[신청] 설정 파일이 없어 기본값을 씁니다: {config_path}", flush=True)
+    elif not config_path and not CONFIG_PATH.exists():
+        print("[신청] config.json 이 없어 기본값을 씁니다.", flush=True)
+    detail = None
+    if detail_path:
+        try:
+            detail = json.loads(Path(detail_path).read_text(encoding="utf-8"))
+            print(f"[신청] 상세 JSON 사용: {detail_path}", flush=True)
+        except Exception as exc:
+            print(f"[신청] 상세 JSON 읽기 실패: {detail_path} ({exc})", flush=True)
+            return 2
+    elif fetch_detail:
+        detail = fetch_event_detail(event_id, cfg)
+        if detail is None:
+            print("[신청] 상세 조회 실패(차단/네트워크). --detail 파일을 지정하거나 자택 PC에서 실행하세요.", flush=True)
+        else:
+            print("[신청] 상세 JSON 수신 성공", flush=True)
+
+    request = build_apply_request(event_id, size, detail=detail, cfg=cfg, product_id=product_id)
+    print(f"[신청] {request['method']} {request['url']}", flush=True)
+    print(f"[신청] 헤더: {json.dumps(request['headers'], ensure_ascii=False)}", flush=True)
+    print(f"[신청] 바디: {json.dumps(request['json'], ensure_ascii=False)}", flush=True)
+    if request.get("option"):
+        option = request["option"]
+        print(
+            f"[신청] 옵션 확정: {option.get('size_name') or option.get('size_code')} "
+            f"(optionItemNo={option.get('option_item_no')}, 상품 {option.get('product_id')})",
+            flush=True,
+        )
+        if option.get("out_of_stock"):
+            print("[신청] 경고: 해당 옵션이 품절로 표시되어 있습니다.", flush=True)
+    if request.get("error"):
+        print(f"[신청] {request['error']}", flush=True)
+
+    if not send:
+        if not request["ready"]:
+            print("[신청] 옵션 미확정: --detail 또는 --fetch-detail 로 상세 JSON을 주면 "
+                  "optionItemNo·productId 까지 채워집니다.", flush=True)
+        print("[드라이런] 요청만 만들었습니다. 실제 전송은 --send (자택 PC 전용).", flush=True)
+        _append_apply_log({"ts": datetime.now().isoformat(timespec="seconds"),
+                           "event_id": event_id, "size": size, "mode": "dry-run",
+                           "url": request["url"], "body": request["json"],
+                           "ready": request["ready"]})
+        return 0
+
+    if not request["ready"]:
+        print("[신청] 사이즈 옵션을 확정하지 못해 전송을 중단했습니다.", flush=True)
+        return 2
+    if not STATE_PATH.exists():
+        print("[신청] 로그인 상태 파일(musinsa_state.json)이 없습니다. --login 으로 먼저 로그인하세요.", flush=True)
+        return 2
+
+    print("[신청] 실제 전송합니다...", flush=True)
+    try:
+        result = _post_with_session(request, timeout=timeout)
+    except Exception as exc:
+        print(f"[신청] 전송 실패: {type(exc).__name__}: {exc}", flush=True)
+        _append_apply_log({"ts": datetime.now().isoformat(timespec="seconds"),
+                           "event_id": event_id, "size": size, "mode": "send",
+                           "url": request["url"], "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+
+    info = _slim_response(result.get("body") or "", result.get("content_type") or "")
+    print(f"[신청] 상태코드: {result.get('status')} ({info['content_type'] or 'unknown'})", flush=True)
+    print(f"[신청] 응답 요약: {info['text'] or '(본문 없음)'}", flush=True)
+    if info["error_hint"]:
+        print(f"[신청] 오류 문구: {info['error_hint']}", flush=True)
+    ok = isinstance(result.get("status"), int) and 200 <= result["status"] < 300
+    print(f"[신청] 결과: {'접수 성공(응답 기준)' if ok else '실패'}", flush=True)
+    _append_apply_log({"ts": datetime.now().isoformat(timespec="seconds"),
+                       "event_id": event_id, "size": size, "mode": "send",
+                       "url": request["url"], "body": request["json"],
+                       "status": result.get("status"), "response": info["text"],
+                       "error_hint": info["error_hint"], "ok": ok})
+    return 0 if ok else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="무신사 체험단 자동화 CLI")
     parser.add_argument("--login", action="store_true", help="무신사 로그인 창 열기")
     parser.add_argument("--login-id", type=str, default=None, help="로그인 아이디 자동 입력")
     parser.add_argument("--list", action="store_true", help="진행 중 체험단 목록 출력")
     parser.add_argument("--out", type=str, default=None, help="--list 결과를 저장할 JSON 파일 경로")
     parser.add_argument("--inspect", action="store_true", help="응모 화면 DOM/네트워크 수집기 실행")
-    parser.add_argument("--event-id", type=int, default=None, help="특정 체험단 ID로 바로 이동")
-    args = parser.parse_args()
+    parser.add_argument("--event-id", type=int, default=None, help="특정 체험단 ID로 바로 이동(--inspect)")
 
+    parser.add_argument("--apply", action="store_true", help="체험단 신청 뼈대 실행 (기본 드라이런)")
+    parser.add_argument("--event", type=str, default=None, help="신청할 체험단 ID (--apply)")
+    parser.add_argument("--size", type=str, default=None, help="신청 사이즈: L, 32, 260, M, 100 등")
+    parser.add_argument("--send", action="store_true", help="실제 POST 전송 (자택 PC 전용)")
+    parser.add_argument("--config", type=str, default=None, help="설정 파일 경로 (예: config.yeob2.json)")
+    parser.add_argument("--profile", type=str, default=None, help="설정 프로필 이름 (예: yeob2 → config.yeob2.json)")
+    parser.add_argument("--detail", type=str, default=None, help="이벤트 상세 JSON 파일 경로")
+    parser.add_argument("--product-id", type=int, default=None, help="상품 ID 직접 지정")
+    parser.add_argument("--fetch-detail", action="store_true", help="--apply 시 상세 JSON을 먼저 조회")
+    parser.add_argument("--timeout", type=int, default=20, help="전송 타임아웃(초)")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    config_path = resolve_config_path(args.config, args.profile)
+
+    if args.apply:
+        return run_apply(
+            args.event,
+            args.size,
+            send=args.send,
+            config_path=config_path,
+            detail_path=args.detail,
+            product_id=args.product_id,
+            fetch_detail=args.fetch_detail,
+            timeout=args.timeout,
+        )
     if args.login:
         run_login(login_id=args.login_id)
     elif args.inspect:
         run_inspect(event_id=args.event_id)
     elif args.list:
-        items = fetch_preuser_events()
+        items = fetch_preuser_events(config_path=config_path)
         if args.out:
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -548,8 +985,9 @@ def main():
         else:
             print(json.dumps(items, ensure_ascii=False, indent=2))
     else:
-        parser.print_help()
+        build_parser().print_help()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

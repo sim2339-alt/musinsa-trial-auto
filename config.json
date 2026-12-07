@@ -25,5 +25,22 @@
     }
   },
   "preferred_sizes": ["L", "XL", "100", "105", "32", "33", "34", "270", "275", "FREE", "F", "ONE SIZE"],
-  "max_ratio": 0
+  "max_ratio": 0,
+  "_apply_설명": "자동 신청 요청 명세입니다. endpoint_template 은 공개 자료로 확인되지 않은 가설이라, dumps 분석(inspect_parser.py) 1순위 후보의 URL·헤더·바디로 바꿔 넣어야 정확합니다. body_template 의 {event_id}/{product_id}/{option_item_no} 는 실행할 때 채워집니다.",
+  "apply": {
+    "method": "POST",
+    "endpoint_template": "https://www.musinsa.com/preuser/events/{event_id}/apply",
+    "detail_url_template": "https://www.musinsa.com/preuser/events/{event_id}",
+    "headers": {
+      "Accept": "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.musinsa.com",
+      "Referer": "https://www.musinsa.com/preuser/events/{event_id}"
+    },
+    "body_template": {
+      "eventId": "{event_id}",
+      "productId": "{product_id}",
+      "optionItemNo": "{option_item_no}"
+    }
+  }
 }
