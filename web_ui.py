@@ -116,12 +116,13 @@ HTML_PAGE = """<!doctype html>
           <th>브랜드 / 상품명</th>
           <th>모집 / 응모</th>
           <th>경쟁률</th>
+          <th>대상 / 신청 사이즈</th>
           <th>마감</th>
           <th>동작</th>
         </tr>
       </thead>
       <tbody id="evBody">
-        <tr><td colspan="6" class="muted">[2. 진행 중 체험단 불러오기]를 눌러 주세요.</td></tr>
+        <tr><td colspan="7" class="muted">[2. 진행 중 체험단 불러오기]를 눌러 주세요.</td></tr>
       </tbody>
     </table>
   </div>
@@ -178,11 +179,17 @@ async function fetchCachedEvents() {
 }
 
 async function loadEvents() {
-  document.getElementById('evBody').innerHTML = '<tr><td colspan="6" class="muted">목록 불러오기 실행 중... 위 실행 로그와 열린 Chrome 창을 확인해 주세요.</td></tr>';
+  document.getElementById('evBody').innerHTML = '<tr><td colspan="7" class="muted">목록 불러오기 실행 중... 위 실행 로그와 열린 Chrome 창을 확인해 주세요.</td></tr>';
   const r = await api('/api/list', 'POST');
   if (!r.ok) {
     alert(r.message || '실행 실패');
   }
+}
+
+function sizeLabel(e) {
+  const map = { men: '남성', women: '여성', kids: '키즈' };
+  if (!e.suggested_size) return '';
+  return (map[e.target] || e.target || '') + ' ' + e.suggested_size + (e.size_assumed ? ' (남성가정)' : '');
 }
 
 function renderEvents() {
@@ -190,7 +197,7 @@ function renderEvents() {
   const rows = hideEx ? eventsData.filter(e => !e.excluded_reason) : eventsData;
   document.getElementById('evCount').textContent = `(${rows.length}건 / 전체 ${eventsData.length}건)`;
   if (!rows.length) {
-    document.getElementById('evBody').innerHTML = '<tr><td colspan="6" class="muted">표시할 체험단이 없습니다.</td></tr>';
+    document.getElementById('evBody').innerHTML = '<tr><td colspan="7" class="muted">표시할 체험단이 없습니다.</td></tr>';
     return;
   }
   document.getElementById('evBody').innerHTML = rows.map(e => `
@@ -202,6 +209,7 @@ function renderEvents() {
       </td>
       <td>${e.recruitmentCount}명 / ${e.applicantsCount}명</td>
       <td>${e.ratio}:1</td>
+      <td>${sizeLabel(e)}</td>
       <td>${e.endDate || ''}</td>
       <td><button class="sec" onclick="startInspect(${e.id})">구조 수집</button></td>
     </tr>

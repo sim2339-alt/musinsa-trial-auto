@@ -20,6 +20,21 @@ UA = (
 )
 
 
+try:  # 사이즈 규칙 모듈 (없어도 예전처럼 동작)
+    import sizes as size_rule_mod
+except Exception:  # pragma: no cover
+    size_rule_mod = None
+
+
+def _suggest_size(name: str, brand: str, rules: dict | None) -> dict:
+    if size_rule_mod is None:
+        return {"target": "", "category": "", "size": "", "assumed": False}
+    try:
+        return size_rule_mod.suggest(name, brand, rules)
+    except Exception:
+        return {"target": "", "category": "", "size": "", "assumed": False}
+
+
 def load_config() -> dict:
     defaults = {
         "deny_categories": ["BEAUTY"],
@@ -384,6 +399,7 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
         rec = item.get("recruitmentCount") or 0
         app = item.get("applicantsCount") or 0
         ratio = round(app / rec, 1) if rec > 0 else 0
+        size_pick = _suggest_size(name, brand_name, cfg.get("size_rules"))
         results.append(
             {
                 "id": item.get("id"),
@@ -396,6 +412,10 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True) 
                 "ratio": ratio,
                 "mainImage": item.get("mainImage"),
                 "excluded_reason": excluded_reason,
+                "target": size_pick["target"],
+                "target_category": size_pick["category"],
+                "suggested_size": size_pick["size"],
+                "size_assumed": size_pick["assumed"],
                 "url": f"https://www.musinsa.com/preuser/events/{item.get('id')}",
             }
         )
